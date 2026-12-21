@@ -1,0 +1,73 @@
+services:
+  radar:
+    build: .
+    image: ghcr.io/soydex/rageops-radar:${RAGEOPS_TAG:-latest}
+    container_name: rageops-radar
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    environment:
+      - RAGEOPS_BIND=0.0.0.0:8080
+      - RAGEOPS_DB_PATH=/app/data/rageops.db
+      - RAGEOPS_LOG_FORMAT=compact
+    volumes:
+      - /home/ubuntu/rageops-data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  web:
+    build: ./web
+    image: ghcr.io/soydex/rageops-web:${RAGEOPS_TAG:-latest}
+    container_name: rageops-web
+    restart: unless-stopped
+    depends_on:
+      radar:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.next/cache:size=64m,uid=1000,gid=1000,mode=0755
+    ports:
+      - "172.17.0.1:3010:3010"
+      - "127.0.0.1:3010:3010"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=3010
+      - RAGEOPS_API_URL=http://radar:8080
+      - NEXT_PUBLIC_SITE_URL=${RAGEOPS_PUBLIC_URL:-https://radar.soydex.dev}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3010/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

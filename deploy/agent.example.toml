@@ -1,0 +1,16 @@
+agent_id = "cfx-node-1"
+platform = "fivem-enhanced"
+systemd_service = "fivem"
+server_symlink = "/home/fivem/FXServer/server"
+artifacts_dir = "/home/fivem/artifacts_new"
+server_data_dir = "/home/fivem/FXServer/server-data"
+socket_path = "/run/rageops-agent.sock"
+socket_mode = 432
+rcon_addr = "127.0.0.1:30120"
+fx_http_url = "http://127.0.0.1:30120"
+pre_stop_rcon_command = "say Server {action} in 2 seconds..."
+pre_stop_delay_secs = 2
+healthcheck_timeout_secs = 30
+radar_url = "https://radar.soydex.dev"
+telemetry_opt_in = false
+telemetry_interval_secs = 60

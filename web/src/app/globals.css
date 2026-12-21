@@ -1,0 +1,70 @@
+@import "tailwindcss";
+@import "../styles/tokens.css";
+
+@theme inline {
+  --color-terminal: var(--terminal);
+}
+
+:root {
+  --terminal: #050309;
+  --font-geist-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-geist-mono: "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-geist-sans);
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+}
+
+.radar-grid-bg {
+  background-image:
+    radial-gradient(
+      ellipse 65% 42% at 50% -10%,
+      color-mix(in oklab, var(--color-primary-500) 14%, transparent),
+      transparent 70%
+    ),
+    linear-gradient(
+      to right,
+      color-mix(in oklab, var(--border) 35%, transparent) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      to bottom,
+      color-mix(in oklab, var(--border) 35%, transparent) 1px,
+      transparent 1px
+    );
+  background-size:
+    100% 100%,
+    48px 48px,
+    48px 48px;
+}
+
+@keyframes radar-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.reveal-1 {
+  animation: radar-reveal 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.reveal-2 {
+  animation: radar-reveal 0.48s cubic-bezier(0.16, 1, 0.3, 1) 0.06s both;
+}
+
+.reveal-3 {
+  animation: radar-reveal 0.52s cubic-bezier(0.16, 1, 0.3, 1) 0.12s both;
+}

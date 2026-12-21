@@ -1,0 +1,19 @@
+[Unit]
+Description=rageops-agent RAGE / Cfx.re server control daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rageops-agent --config /etc/rageops/agent.toml serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectHome=false
+ProtectSystem=strict
+ReadWritePaths=/run /home/fivem/FXServer /home/fivem/artifacts_new
+Environment=RUST_LOG=info,rageops_agent=debug
+
+[Install]
+WantedBy=multi-user.target
