@@ -7,7 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
 use rageops_core::{
     AgentTelemetryReport, ArtifactRecord, BuildStabilitySummary, EcosystemSnapshot,
     ForumAnnouncement, NativeChangeKind, NativeDiff, NativeEntry, Platform, RadarEvent,
@@ -370,7 +370,10 @@ async fn events_sse_handler(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let initial = stream::once(std::future::ready(Ok(Event::default()
+        .event("connected")
+        .data("ok"))));
+    let updates = stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -384,7 +387,7 @@ async fn events_sse_handler(
         }
     });
 
-    Sse::new(stream).keep_alive(
+    Sse::new(initial.chain(updates)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(20))
             .text("keep-alive"),
