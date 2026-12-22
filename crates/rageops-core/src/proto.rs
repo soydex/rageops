@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use thiserror::Error;
 
+const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("unexpected end of buffer")]
@@ -181,34 +183,58 @@ pub struct StreamDecodeResult {
     pub decode_errors: u64,
 }
 
-pub fn decode_stream(bytes: &[u8]) -> StreamDecodeResult {
-    let mut servers = Vec::new();
-    let mut decode_errors = 0u64;
-    let mut pos = 0usize;
+#[derive(Debug, Default)]
+pub struct StreamDecoder {
+    pending: Vec<u8>,
+    decode_errors: u64,
+    corrupted: bool,
+}
 
-    while pos + 4 <= bytes.len() {
-        let frame_len =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
-        pos += 4;
-
-        if frame_len == 0 || pos.saturating_add(frame_len) > bytes.len() {
-            decode_errors += 1;
-            break;
-        }
-
-        let frame = &bytes[pos..pos + frame_len];
-        pos += frame_len;
-
-        match decode_server(frame) {
-            Ok(srv) => servers.push(srv),
-            Err(_) => decode_errors += 1,
-        }
+impl StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
     }
 
+    pub fn push(&mut self, chunk: &[u8], mut on_server: impl FnMut(MasterServer)) {
+        if self.corrupted {
+            return;
+        }
+        self.pending.extend_from_slice(chunk);
+
+        let mut pos = 0usize;
+        while let Some(header) = self.pending[pos..].first_chunk::<4>() {
+            let frame_len = u32::from_le_bytes(*header) as usize;
+            if frame_len == 0 || frame_len > MAX_FRAME_LEN {
+                self.decode_errors += 1;
+                self.corrupted = true;
+                self.pending = Vec::new();
+                return;
+            }
+            let start = pos + 4;
+            let Some(frame) = self.pending.get(start..start + frame_len) else {
+                break;
+            };
+            match decode_server(frame) {
+                Ok(srv) => on_server(srv),
+                Err(_) => self.decode_errors += 1,
+            }
+            pos = start + frame_len;
+        }
+        self.pending.drain(..pos);
+    }
+
+    pub fn finish(self) -> u64 {
+        self.decode_errors + u64::from(self.pending.len() >= 4)
+    }
+}
+
+pub fn decode_stream(bytes: &[u8]) -> StreamDecodeResult {
+    let mut servers = Vec::new();
+    let mut decoder = StreamDecoder::new();
+    decoder.push(bytes, |srv| servers.push(srv));
     StreamDecodeResult {
         servers,
-        decode_errors,
+        decode_errors: decoder.finish(),
     }
 }
 
@@ -279,5 +305,47 @@ mod tests {
             Some("fr-FR")
         );
         assert!(srv.data.enhanced_host_support);
+    }
+
+    fn framed_server(endpoint: &[u8]) -> Vec<u8> {
+        let mut server = Vec::new();
+        push_bytes(&mut server, 1, endpoint);
+        let mut frame = (server.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&server);
+        frame
+    }
+
+    #[test]
+    fn decodes_the_same_servers_whatever_the_chunk_size() {
+        let mut stream = framed_server(b"first");
+        stream.extend(framed_server(b"second"));
+        stream.extend(framed_server(b"third"));
+
+        for size in 1..=stream.len() {
+            let mut endpoints = Vec::new();
+            let mut decoder = StreamDecoder::new();
+            for chunk in stream.chunks(size) {
+                decoder.push(chunk, |srv| endpoints.push(srv.endpoint));
+            }
+            assert_eq!(endpoints, vec!["first", "second", "third"]);
+            assert_eq!(decoder.finish(), 0);
+        }
+    }
+
+    #[test]
+    fn counts_truncated_and_corrupted_streams_once() {
+        let mut truncated = framed_server(b"first");
+        truncated.extend(framed_server(b"second"));
+        truncated.pop();
+        let decoded = decode_stream(&truncated);
+        assert_eq!(decoded.servers.len(), 1);
+        assert_eq!(decoded.decode_errors, 1);
+
+        let mut corrupted = framed_server(b"first");
+        corrupted.extend_from_slice(&[0; 4]);
+        corrupted.extend(framed_server(b"second"));
+        let decoded = decode_stream(&corrupted);
+        assert_eq!(decoded.servers.len(), 1);
+        assert_eq!(decoded.decode_errors, 1);
     }
 }
