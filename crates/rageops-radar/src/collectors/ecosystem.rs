@@ -3,24 +3,26 @@ use anyhow::Result;
 use chrono::Utc;
 use rageops_core::{
     ArtifactRecord, EcosystemSnapshot, MasterServer, Platform, RadarEvent, RankedCount,
-    classify_server, decode_stream, is_french_server,
+    StreamDecoder, classify_server, is_french_server,
 };
 use std::collections::{BTreeMap, HashMap};
 
 const STREAM_REDIR_URL: &str = "https://frontend.cfx-services.net/api/servers/streamRedir/";
 
 pub async fn collect(ctx: &CollectorContext) -> Result<u64> {
-    let bytes = ctx
+    let mut response = ctx
         .client
         .get(STREAM_REDIR_URL)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
 
-    let decoded = decode_stream(&bytes);
-    let (snapshot, discovered_builds) = aggregate_servers(&decoded.servers, decoded.decode_errors);
+    let mut decoder = StreamDecoder::new();
+    let mut aggregator = EcosystemAggregator::default();
+    while let Some(chunk) = response.chunk().await? {
+        decoder.push(&chunk, |srv| aggregator.add(&srv));
+    }
+    let (snapshot, discovered_builds) = aggregator.finish(decoder.finish());
 
     ctx.db.insert_ecosystem_snapshot(&snapshot)?;
     let _ = ctx.db.prune_old_records(90, 30);
@@ -57,45 +59,45 @@ pub async fn collect(ctx: &CollectorContext) -> Result<u64> {
     Ok(snapshot.total_servers)
 }
 
-pub fn aggregate_servers(
-    servers: &[MasterServer],
-    decode_errors: u64,
-) -> (EcosystemSnapshot, HashMap<(Platform, String), u64>) {
-    let mut total_players = 0u64;
-    let mut fr_servers = 0u64;
-    let mut fr_players = 0u64;
+#[derive(Default)]
+pub struct EcosystemAggregator {
+    total_servers: u64,
+    total_players: u64,
+    fr_servers: u64,
+    fr_players: u64,
+    by_platform_servers: BTreeMap<String, u64>,
+    by_platform_players: BTreeMap<String, u64>,
+    fr_by_platform_servers: BTreeMap<String, u64>,
+    fr_by_platform_players: BTreeMap<String, u64>,
+    build_counts: HashMap<String, u64>,
+    tag_counts: HashMap<String, u64>,
+    resource_counts: HashMap<String, u64>,
+    nextgen_builds: HashMap<(Platform, String), u64>,
+}
 
-    let mut by_platform_servers: BTreeMap<String, u64> = BTreeMap::new();
-    let mut by_platform_players: BTreeMap<String, u64> = BTreeMap::new();
-    let mut fr_by_platform_servers: BTreeMap<String, u64> = BTreeMap::new();
-    let mut fr_by_platform_players: BTreeMap<String, u64> = BTreeMap::new();
-
-    let mut build_counts: HashMap<String, u64> = HashMap::new();
-    let mut tag_counts: HashMap<String, u64> = HashMap::new();
-    let mut resource_counts: HashMap<String, u64> = HashMap::new();
-    let mut nextgen_builds: HashMap<(Platform, String), u64> = HashMap::new();
-
-    for srv in servers {
+impl EcosystemAggregator {
+    pub fn add(&mut self, srv: &MasterServer) {
         let players = srv.data.clients.max(0) as u64;
         let platform = classify_server(&srv.data.server, &srv.data.vars);
         let pkey = platform.as_str().to_string();
         let french = is_french_server(&srv.data.hostname, &srv.data.vars);
 
-        total_players += players;
-        *by_platform_servers.entry(pkey.clone()).or_insert(0) += 1;
-        *by_platform_players.entry(pkey.clone()).or_insert(0) += players;
+        self.total_servers += 1;
+        self.total_players += players;
+        *self.by_platform_servers.entry(pkey.clone()).or_insert(0) += 1;
+        *self.by_platform_players.entry(pkey.clone()).or_insert(0) += players;
 
         if french {
-            fr_servers += 1;
-            fr_players += players;
-            *fr_by_platform_servers.entry(pkey.clone()).or_insert(0) += 1;
-            *fr_by_platform_players.entry(pkey).or_insert(0) += players;
+            self.fr_servers += 1;
+            self.fr_players += players;
+            *self.fr_by_platform_servers.entry(pkey.clone()).or_insert(0) += 1;
+            *self.fr_by_platform_players.entry(pkey).or_insert(0) += players;
         }
 
         if let Some(build) = extract_build_label(&srv.data.server) {
-            *build_counts.entry(build.clone()).or_insert(0) += 1;
+            *self.build_counts.entry(build.clone()).or_insert(0) += 1;
             if matches!(platform, Platform::FivemEnhanced | Platform::Sixm) {
-                *nextgen_builds.entry((platform, build)).or_insert(0) += 1;
+                *self.nextgen_builds.entry((platform, build)).or_insert(0) += 1;
             }
         }
 
@@ -103,7 +105,7 @@ pub fn aggregate_servers(
             for tag in tags.split(',') {
                 let clean = tag.trim().to_ascii_lowercase();
                 if clean.len() >= 2 && clean.len() <= 32 {
-                    *tag_counts.entry(clean).or_insert(0) += 1;
+                    *self.tag_counts.entry(clean).or_insert(0) += 1;
                 }
             }
         }
@@ -111,28 +113,33 @@ pub fn aggregate_servers(
         for res in &srv.data.resources {
             let trimmed = res.trim();
             if !trimmed.is_empty() && !is_builtin_resource(trimmed) {
-                *resource_counts.entry(trimmed.to_string()).or_insert(0) += 1;
+                *self.resource_counts.entry(trimmed.to_string()).or_insert(0) += 1;
             }
         }
     }
 
-    let snapshot = EcosystemSnapshot {
-        captured_at: Utc::now(),
-        total_servers: servers.len() as u64,
-        total_players,
-        fr_servers,
-        fr_players,
-        by_platform_servers,
-        by_platform_players,
-        fr_by_platform_servers,
-        fr_by_platform_players,
-        top_builds: top_n(build_counts, 15),
-        top_tags: top_n(tag_counts, 25),
-        top_resources: top_n(resource_counts, 25),
-        decode_errors,
-    };
+    pub fn finish(
+        self,
+        decode_errors: u64,
+    ) -> (EcosystemSnapshot, HashMap<(Platform, String), u64>) {
+        let snapshot = EcosystemSnapshot {
+            captured_at: Utc::now(),
+            total_servers: self.total_servers,
+            total_players: self.total_players,
+            fr_servers: self.fr_servers,
+            fr_players: self.fr_players,
+            by_platform_servers: self.by_platform_servers,
+            by_platform_players: self.by_platform_players,
+            fr_by_platform_servers: self.fr_by_platform_servers,
+            fr_by_platform_players: self.fr_by_platform_players,
+            top_builds: top_n(self.build_counts, 15),
+            top_tags: top_n(self.tag_counts, 25),
+            top_resources: top_n(self.resource_counts, 25),
+            decode_errors,
+        };
 
-    (snapshot, nextgen_builds)
+        (snapshot, self.nextgen_builds)
+    }
 }
 
 fn extract_build_label(server_str: &str) -> Option<String> {
@@ -225,7 +232,11 @@ mod tests {
             },
         ];
 
-        let (snap, nextgen) = aggregate_servers(&servers, 0);
+        let mut aggregator = EcosystemAggregator::default();
+        for srv in &servers {
+            aggregator.add(srv);
+        }
+        let (snap, nextgen) = aggregator.finish(0);
         assert_eq!(snap.total_servers, 2);
         assert_eq!(snap.total_players, 144);
         assert_eq!(snap.fr_servers, 1);

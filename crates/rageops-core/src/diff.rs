@@ -1,7 +1,7 @@
 use crate::models::{NativeChangeKind, NativeDiff, NativeEntry, NativeParam};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, btree_map::Entry};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -31,12 +31,16 @@ struct RawNative {
 pub type NativeCatalog = BTreeMap<String, NativeEntry>;
 
 pub fn parse_natives_json(raw: &str) -> Result<NativeCatalog, NativeParseError> {
-    let parsed: HashMap<String, HashMap<String, RawNative>> = serde_json::from_str(raw)?;
+    let parsed: BTreeMap<String, BTreeMap<String, RawNative>> = serde_json::from_str(raw)?;
     let mut catalog = NativeCatalog::new();
 
     for (namespace, entries) in parsed {
         for (hash, item) in entries {
             let normalized_hash = hash.trim().to_ascii_uppercase();
+            let slot = catalog.entry(format!("{namespace}::{normalized_hash}"));
+            if item.name.is_none() && matches!(slot, Entry::Occupied(_)) {
+                continue;
+            }
             let name = item
                 .name
                 .unwrap_or_else(|| format!("N_{}", normalized_hash.trim_start_matches("0X")));
@@ -55,19 +59,15 @@ pub fn parse_natives_json(raw: &str) -> Result<NativeCatalog, NativeParseError> 
                 .unwrap_or_else(|| "void".to_string());
             let description = item.description.or(item.comment);
 
-            let key = format!("{namespace}::{normalized_hash}");
-            catalog.insert(
-                key,
-                NativeEntry {
-                    namespace: namespace.clone(),
-                    hash: normalized_hash,
-                    name,
-                    params,
-                    return_type,
-                    api_set: item.apiset,
-                    description,
-                },
-            );
+            slot.insert_entry(NativeEntry {
+                namespace: namespace.clone(),
+                hash: normalized_hash,
+                name,
+                params,
+                return_type,
+                api_set: item.apiset,
+                description,
+            });
         }
     }
 
@@ -152,6 +152,24 @@ pub fn diff_catalogs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_differing_only_by_case_resolve_to_the_named_entry() {
+        let named_lower = r#"{"CUTSCENE": {
+            "0xABCD": {"results": "void"},
+            "0xabcd": {"name": "NAMED", "results": "BOOL"}
+        }}"#;
+        let named_upper = r#"{"CUTSCENE": {
+            "0xABCD": {"name": "NAMED", "results": "BOOL"},
+            "0xabcd": {"results": "void"}
+        }}"#;
+
+        for raw in [named_lower, named_upper] {
+            let catalog = parse_natives_json(raw).unwrap();
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog["CUTSCENE::0XABCD"].name, "NAMED");
+        }
+    }
 
     #[test]
     fn parses_and_diffs_natives_accurately() {
